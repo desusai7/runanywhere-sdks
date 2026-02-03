@@ -15,7 +15,8 @@ public class AlamofireDownloadService: @unchecked Sendable {
     // MARK: - Properties
 
     let session: Session
-    var activeDownloadRequests: [String: DownloadRequest] = [:]
+    private var activeDownloadRequests: [String: DownloadRequest] = [:]
+    private let activeRequestsLock = NSLock()
     let logger = SDKLogger(category: "AlamofireDownloadService")
 
     // MARK: - Services
@@ -67,9 +68,9 @@ public class AlamofireDownloadService: @unchecked Sendable {
     }
 
     public func cancelDownload(taskId: String) {
-        if let downloadRequest = activeDownloadRequests[taskId] {
+        if let downloadRequest = getActiveDownloadRequest(for: taskId) {
             downloadRequest.cancel()
-            activeDownloadRequests.removeValue(forKey: taskId)
+            _ = removeActiveDownloadRequest(for: taskId)
 
             // Notify C++ bridge
             Task {
@@ -85,7 +86,7 @@ public class AlamofireDownloadService: @unchecked Sendable {
 
     /// Pause all active downloads
     public func pauseAll() {
-        activeDownloadRequests.values.forEach { $0.suspend() }
+        snapshotActiveDownloadRequests().forEach { $0.suspend() }
         Task {
             try? await CppBridge.Download.shared.pauseAll()
         }
@@ -94,7 +95,7 @@ public class AlamofireDownloadService: @unchecked Sendable {
 
     /// Resume all paused downloads
     public func resumeAll() {
-        activeDownloadRequests.values.forEach { $0.resume() }
+        snapshotActiveDownloadRequests().forEach { $0.resume() }
         Task {
             try? await CppBridge.Download.shared.resumeAll()
         }
@@ -154,7 +155,7 @@ public class AlamofireDownloadService: @unchecked Sendable {
             result: Task {
                 defer {
                     progressContinuation.finish()
-                    self.activeDownloadRequests.removeValue(forKey: taskId)
+                    _ = self.removeActiveDownloadRequest(for: taskId)
                 }
 
                 do {
@@ -336,6 +337,38 @@ public class AlamofireDownloadService: @unchecked Sendable {
             "localPath": finalPath.path,
             "fileSize": fileSize
         ])
+    }
+
+    // MARK: - Thread-safe Active Request Access
+
+    func withActiveRequestsLock<T>(_ body: () -> T) -> T {
+        activeRequestsLock.lock()
+        defer { activeRequestsLock.unlock() }
+        return body()
+    }
+
+    func setActiveDownloadRequest(_ request: DownloadRequest, for taskId: String) {
+        withActiveRequestsLock {
+            activeDownloadRequests[taskId] = request
+        }
+    }
+
+    func getActiveDownloadRequest(for taskId: String) -> DownloadRequest? {
+        withActiveRequestsLock {
+            activeDownloadRequests[taskId]
+        }
+    }
+
+    func removeActiveDownloadRequest(for taskId: String) -> DownloadRequest? {
+        withActiveRequestsLock {
+            activeDownloadRequests.removeValue(forKey: taskId)
+        }
+    }
+
+    func snapshotActiveDownloadRequests() -> [DownloadRequest] {
+        withActiveRequestsLock {
+            Array(activeDownloadRequests.values)
+        }
     }
 
     // MARK: - Helper Methods
