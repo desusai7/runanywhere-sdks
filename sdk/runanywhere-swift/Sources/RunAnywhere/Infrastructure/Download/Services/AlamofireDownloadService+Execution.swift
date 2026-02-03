@@ -9,6 +9,10 @@ extension AlamofireDownloadService {
     private static let logProgressIntervalPercent = 10
     /// Public event interval (every 5%)
     private static let publicProgressIntervalFraction = 0.05
+    /// Throttle progress updates to reduce CPU/battery churn
+    private static let progressUpdateInterval: TimeInterval = 0.2
+    /// Minimum progress delta to trigger a progress update
+    private static let progressUpdateMinDelta = 0.01
 
     /// Perform the actual download using Alamofire
     func performDownload(
@@ -24,6 +28,8 @@ extension AlamofireDownloadService {
         }
 
         var lastReportedProgress = -1.0
+        var lastProgressUpdateTime = Date.timeIntervalSinceReferenceDate
+        var lastProgressUpdateValue = -1.0
         let downloadRequest = session.download(url, to: dest)
             .downloadProgress { progress in
                 let downloadProgress = DownloadProgress(
@@ -34,13 +40,28 @@ extension AlamofireDownloadService {
                     state: .downloading
                 )
 
-                // Update C++ bridge with progress
-                Task {
-                    await CppBridge.Download.shared.updateProgress(
-                        taskId: taskId,
-                        bytesDownloaded: progress.completedUnitCount,
-                        totalBytes: progress.totalUnitCount
-                    )
+                // Throttle progress updates to reduce churn
+                let progressValue = progress.fractionCompleted
+                let now = Date.timeIntervalSinceReferenceDate
+                let shouldUpdate =
+                    progressValue >= 1.0 ||
+                    (now - lastProgressUpdateTime) >= Self.progressUpdateInterval ||
+                    (progressValue - lastProgressUpdateValue) >= Self.progressUpdateMinDelta
+
+                if shouldUpdate {
+                    lastProgressUpdateTime = now
+                    lastProgressUpdateValue = progressValue
+
+                    // Update C++ bridge with progress
+                    Task {
+                        await CppBridge.Download.shared.updateProgress(
+                            taskId: taskId,
+                            bytesDownloaded: progress.completedUnitCount,
+                            totalBytes: progress.totalUnitCount
+                        )
+                    }
+
+                    progressContinuation.yield(downloadProgress)
                 }
 
                 // Log progress at defined intervals (local logging only)
@@ -55,7 +76,6 @@ extension AlamofireDownloadService {
                 }
 
                 // Track progress at defined intervals (via C++ for routing to EventBus/telemetry)
-                let progressValue = progress.fractionCompleted
                 if progressValue - lastReportedProgress >= Self.publicProgressIntervalFraction {
                     lastReportedProgress = progressValue
                     CppBridge.Events.emitDownloadProgress(
@@ -66,11 +86,10 @@ extension AlamofireDownloadService {
                     )
                 }
 
-                progressContinuation.yield(downloadProgress)
             }
             .validate()
 
-        activeDownloadRequests[taskId] = downloadRequest
+        setActiveDownloadRequest(downloadRequest, for: taskId)
 
         return try await withCheckedThrowingContinuation { continuation in
             downloadRequest.response { response in
