@@ -368,6 +368,16 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
     // Make HTTP request
     RAC_LOG_INFO(LOG_CAT, ">>> Calling http_get callback...");
     rac_assignment_http_response_t response = {};
+    auto free_response = [&]() {
+        if (response.response_body) {
+            free((void*)response.response_body);
+            response.response_body = nullptr;
+        }
+        if (response.error_message) {
+            free((void*)response.error_message);
+            response.error_message = nullptr;
+        }
+    };
     rac_result_t result =
         g_callbacks.http_get(endpoint, RAC_TRUE, &response, g_callbacks.user_data);
 
@@ -384,9 +394,12 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
         // Return cached data as fallback
         if (!g_cached_models.empty()) {
             RAC_LOG_INFO(LOG_CAT, "Using cached models as fallback");
-            return copy_models_to_output(g_cached_models, out_models, out_count);
+            auto fallback_result = copy_models_to_output(g_cached_models, out_models, out_count);
+            free_response();
+            return fallback_result;
         }
 
+        free_response();
         return result != RAC_SUCCESS ? result : response.result;
     }
 
@@ -398,9 +411,12 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
         // Return cached data as fallback
         if (!g_cached_models.empty()) {
             RAC_LOG_INFO(LOG_CAT, "Using cached models as fallback");
-            return copy_models_to_output(g_cached_models, out_models, out_count);
+            auto fallback_result = copy_models_to_output(g_cached_models, out_models, out_count);
+            free_response();
+            return fallback_result;
         }
 
+        free_response();
         return RAC_ERROR_HTTP_REQUEST_FAILED;
     }
 
@@ -438,6 +454,7 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
     snprintf(msg, sizeof(msg), "Successfully fetched %zu model assignments", *out_count);
     RAC_LOG_INFO(LOG_CAT, msg);
 
+    free_response();
     return result;
 }
 

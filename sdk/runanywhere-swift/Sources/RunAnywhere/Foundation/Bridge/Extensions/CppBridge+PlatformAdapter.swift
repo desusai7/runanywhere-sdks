@@ -189,11 +189,13 @@ private func platformFileReadCallback(
     do {
         let data = try Data(contentsOf: URL(fileURLWithPath: pathString))
 
-        // Allocate buffer and copy data
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: data.count)
-        data.copyBytes(to: buffer, count: data.count)
+        // Allocate with RAC allocator so C++ can free via rac_free
+        guard let buffer = rac_alloc(data.count) else {
+            return RAC_ERROR_OUT_OF_MEMORY
+        }
+        data.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: data.count)
 
-        outData.pointee = UnsafeMutableRawPointer(buffer)
+        outData.pointee = buffer
         outSize.pointee = data.count
 
         return RAC_SUCCESS

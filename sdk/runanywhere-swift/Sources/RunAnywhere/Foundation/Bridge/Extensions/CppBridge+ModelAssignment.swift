@@ -10,6 +10,11 @@
 import CRACommons
 import Foundation
 
+private func duplicateCString(_ value: String?) -> UnsafePointer<CChar>? {
+    guard let value = value else { return nil }
+    return UnsafePointer(strdup(value))
+}
+
 // MARK: - CppBridge Model Assignment Extension
 
 public extension CppBridge {
@@ -42,40 +47,57 @@ public extension CppBridge {
 
                 // Use semaphore to make async call synchronous for C callback
                 let semaphore = DispatchSemaphore(value: 0)
+                let completionLock = NSLock()
+                var didComplete = false
                 var result: rac_result_t = RAC_ERROR_HTTP_REQUEST_FAILED
 
-                Task {
+                let finish: (rac_result_t, (inout rac_assignment_http_response_t) -> Void) -> Void = { newResult, fill in
+                    completionLock.lock()
+                    defer { completionLock.unlock() }
+                    guard !didComplete else { return }
+                    didComplete = true
+                    result = newResult
+                    fill(&outResponse.pointee)
+                    semaphore.signal()
+                }
+
+                let task = Task {
                     do {
                         let data: Data = try await CppBridge.HTTP.shared.getRaw(
                             endpointStr,
                             requiresAuth: requiresAuth == RAC_TRUE
                         )
 
-                        // Store response body - C++ will copy it
                         let responseStr = String(data: data, encoding: .utf8) ?? ""
-                        responseStr.withCString { cStr in
-                            outResponse.pointee.response_body = UnsafePointer(strdup(cStr))
-                            outResponse.pointee.response_length = data.count
+                        finish(RAC_SUCCESS) { response in
+                            response.response_body = duplicateCString(responseStr)
+                            response.response_length = data.count
+                            response.status_code = 200
+                            response.result = RAC_SUCCESS
+                            response.error_message = nil
                         }
-                        outResponse.pointee.status_code = 200
-                        outResponse.pointee.result = RAC_SUCCESS
-                        outResponse.pointee.error_message = nil
-                        result = RAC_SUCCESS
                     } catch {
-                        let errorMsg = error.localizedDescription
-                        errorMsg.withCString { cStr in
-                            outResponse.pointee.error_message = UnsafePointer(strdup(cStr))
+                        finish(RAC_ERROR_HTTP_REQUEST_FAILED) { response in
+                            response.error_message = duplicateCString(error.localizedDescription)
+                            response.result = RAC_ERROR_HTTP_REQUEST_FAILED
+                            response.status_code = 0
+                            response.response_body = nil
+                            response.response_length = 0
                         }
-                        outResponse.pointee.result = RAC_ERROR_HTTP_REQUEST_FAILED
-                        outResponse.pointee.status_code = 0
-                        outResponse.pointee.response_body = nil
-                        outResponse.pointee.response_length = 0
-                        result = RAC_ERROR_HTTP_REQUEST_FAILED
                     }
-                    semaphore.signal()
                 }
 
-                _ = semaphore.wait(timeout: .now() + 30)
+                if semaphore.wait(timeout: .now() + 30) == .timedOut {
+                    task.cancel()
+                    finish(RAC_ERROR_HTTP_REQUEST_FAILED) { response in
+                        response.error_message = duplicateCString("Model assignment request timed out")
+                        response.result = RAC_ERROR_HTTP_REQUEST_FAILED
+                        response.status_code = 0
+                        response.response_body = nil
+                        response.response_length = 0
+                    }
+                }
+
                 return result
             }
 
