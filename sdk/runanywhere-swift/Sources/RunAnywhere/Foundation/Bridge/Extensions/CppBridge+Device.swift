@@ -9,6 +9,53 @@
 import CRACommons
 import Foundation
 
+// MARK: - C String Cache (Device Info)
+
+/// Stores C strings for device callbacks so pointers remain valid beyond callback return.
+private final class DeviceCStringCache {
+    static let shared = DeviceCStringCache()
+
+    private struct Entry {
+        let value: String
+        let pointer: UnsafeMutablePointer<CChar>
+    }
+
+    private var entries: [String: Entry] = [:]
+    private let lock = NSLock()
+
+    func set(_ key: String, _ value: String?) -> UnsafePointer<CChar>? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let value = value else {
+            if let existing = entries.removeValue(forKey: key) {
+                free(existing.pointer)
+            }
+            return nil
+        }
+
+        if let existing = entries[key], existing.value == value {
+            return UnsafePointer(existing.pointer)
+        }
+
+        if let existing = entries.removeValue(forKey: key) {
+            free(existing.pointer)
+        }
+
+        guard let pointer = strdup(value) else {
+            return nil
+        }
+
+        entries[key] = Entry(value: value, pointer: pointer)
+        return UnsafePointer(pointer)
+    }
+}
+
+private func duplicateCString(_ value: String?) -> UnsafePointer<CChar>? {
+    guard let value = value else { return nil }
+    return UnsafePointer(strdup(value))
+}
+
 // MARK: - Device Bridge
 
 extension CppBridge {
@@ -45,35 +92,37 @@ extension CppBridge {
                 #endif
 
                 // Fill out the device info struct
-                // Note: C strings are managed by Swift and remain valid during callback
+                // Note: C strings are cached by Swift and remain valid beyond the callback
 
                 // Required fields (backend schema)
-                outInfo.pointee.device_id = (deviceId as NSString).utf8String
-                outInfo.pointee.device_model = (deviceInfo.deviceModel as NSString).utf8String
-                outInfo.pointee.device_name = (deviceInfo.deviceName as NSString).utf8String
-                outInfo.pointee.platform = (deviceInfo.platform as NSString).utf8String
-                outInfo.pointee.os_version = (deviceInfo.osVersion as NSString).utf8String
-                outInfo.pointee.form_factor = (deviceInfo.formFactor as NSString).utf8String
-                outInfo.pointee.architecture = (deviceInfo.architecture as NSString).utf8String
-                outInfo.pointee.chip_name = (deviceInfo.chipName as NSString).utf8String
+                outInfo.pointee.device_id = DeviceCStringCache.shared.set("device_id", deviceId)
+                outInfo.pointee.device_model = DeviceCStringCache.shared.set("device_model", deviceInfo.deviceModel)
+                outInfo.pointee.device_name = DeviceCStringCache.shared.set("device_name", deviceInfo.deviceName)
+                outInfo.pointee.platform = DeviceCStringCache.shared.set("platform", deviceInfo.platform)
+                outInfo.pointee.os_version = DeviceCStringCache.shared.set("os_version", deviceInfo.osVersion)
+                outInfo.pointee.form_factor = DeviceCStringCache.shared.set("form_factor", deviceInfo.formFactor)
+                outInfo.pointee.architecture = DeviceCStringCache.shared.set("architecture", deviceInfo.architecture)
+                outInfo.pointee.chip_name = DeviceCStringCache.shared.set("chip_name", deviceInfo.chipName)
                 outInfo.pointee.total_memory = Int64(deviceInfo.totalMemory)
                 outInfo.pointee.available_memory = Int64(deviceInfo.availableMemory)
                 outInfo.pointee.has_neural_engine = deviceInfo.hasNeuralEngine ? RAC_TRUE : RAC_FALSE
                 outInfo.pointee.neural_engine_cores = Int32(deviceInfo.neuralEngineCores)
-                outInfo.pointee.gpu_family = (deviceInfo.gpuFamily as NSString).utf8String
+                outInfo.pointee.gpu_family = DeviceCStringCache.shared.set("gpu_family", deviceInfo.gpuFamily)
                 outInfo.pointee.battery_level = deviceInfo.batteryLevel ?? -1.0
                 if let batteryState = deviceInfo.batteryState {
-                    outInfo.pointee.battery_state = (batteryState as NSString).utf8String
+                    outInfo.pointee.battery_state = DeviceCStringCache.shared.set("battery_state", batteryState)
+                } else {
+                    outInfo.pointee.battery_state = nil
                 }
                 outInfo.pointee.is_low_power_mode = deviceInfo.isLowPowerMode ? RAC_TRUE : RAC_FALSE
                 outInfo.pointee.core_count = Int32(deviceInfo.coreCount)
                 outInfo.pointee.performance_cores = Int32(deviceInfo.performanceCores)
                 outInfo.pointee.efficiency_cores = Int32(deviceInfo.efficiencyCores)
-                outInfo.pointee.device_fingerprint = (deviceId as NSString).utf8String
+                outInfo.pointee.device_fingerprint = DeviceCStringCache.shared.set("device_fingerprint", deviceId)
 
                 // Legacy fields (backward compatibility)
-                outInfo.pointee.device_type = (deviceInfo.deviceType as NSString).utf8String
-                outInfo.pointee.os_name = ("iOS" as NSString).utf8String
+                outInfo.pointee.device_type = DeviceCStringCache.shared.set("device_type", deviceInfo.deviceType)
+                outInfo.pointee.os_name = DeviceCStringCache.shared.set("os_name", "iOS")
                 outInfo.pointee.processor_count = Int32(deviceInfo.coreCount)
                 outInfo.pointee.is_simulator = isSimulator ? RAC_TRUE : RAC_FALSE
             }
@@ -81,7 +130,7 @@ extension CppBridge {
             // Get device ID callback
             callbacks.get_device_id = { _ in
                 let deviceId = DeviceIdentity.persistentUUID
-                return (deviceId as NSString).utf8String
+                return DeviceCStringCache.shared.set("device_id", deviceId)
             }
 
             // Check if registered callback
@@ -119,7 +168,7 @@ extension CppBridge {
                         guard let jsonData = jsonStr.data(using: .utf8) else {
                             outResponse.pointee.result = RAC_ERROR_INVALID_ARGUMENT
                             outResponse.pointee.status_code = 0
-                            outResponse.pointee.error_message = ("Invalid JSON data" as NSString).utf8String
+                            outResponse.pointee.error_message = duplicateCString("Invalid JSON data")
                             result = RAC_ERROR_INVALID_ARGUMENT
                             semaphore.signal()
                             return
@@ -135,13 +184,15 @@ extension CppBridge {
                         outResponse.pointee.result = RAC_SUCCESS
                         outResponse.pointee.status_code = 200
                         if let responseStr = String(data: responseData, encoding: .utf8) {
-                            outResponse.pointee.response_body = (responseStr as NSString).utf8String
+                            outResponse.pointee.response_body = duplicateCString(responseStr)
+                        } else {
+                            outResponse.pointee.response_body = nil
                         }
                         result = RAC_SUCCESS
                     } catch {
                         outResponse.pointee.result = RAC_ERROR_NETWORK_ERROR
                         outResponse.pointee.status_code = 0
-                        outResponse.pointee.error_message = (error.localizedDescription as NSString).utf8String
+                        outResponse.pointee.error_message = duplicateCString(error.localizedDescription)
                         result = RAC_ERROR_NETWORK_ERROR
                     }
                     semaphore.signal()

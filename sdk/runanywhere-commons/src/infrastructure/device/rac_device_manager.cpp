@@ -8,6 +8,7 @@
 
 #include "rac/infrastructure/device/rac_device_manager.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -174,6 +175,16 @@ rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const 
 
     // Step 8: Make HTTP request via callback
     rac_device_http_response_t response = {};
+    auto free_response = [&]() {
+        if (response.response_body) {
+            free((void*)response.response_body);
+            response.response_body = nullptr;
+        }
+        if (response.error_message) {
+            free((void*)response.error_message);
+            response.error_message = nullptr;
+        }
+    };
     result = state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
                                        state.callbacks.user_data);
 
@@ -190,6 +201,7 @@ rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const 
         emit_device_registration_failed(result != RAC_SUCCESS ? result : response.result,
                                         response.error_message ? response.error_message
                                                                : "HTTP request failed");
+        free_response();
         return result != RAC_SUCCESS ? result : response.result;
     }
 
@@ -200,6 +212,7 @@ rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const 
     emit_device_registered(device_id);
 
     RAC_LOG_INFO(LOG_CAT, "Device registration successful");
+    free_response();
     return RAC_SUCCESS;
 }
 
