@@ -344,10 +344,7 @@ public enum RunAnywhere {
         logger.debug("Service bridges initialized")
 
         // Step 4: Set base directory for C++ model paths
-        if let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            try CppBridge.ModelPaths.setBaseDirectory(documentsURL)
-            logger.debug("Model paths base directory set")
-        }
+        try configureModelBaseDirectory(logger: logger)
 
         // Step 5: Register device via CppBridge (C++ handles all business logic)
         do {
@@ -405,6 +402,56 @@ public enum RunAnywhere {
             try await CppBridge.Auth.authenticate(apiKey: params.apiKey)
             logger.info("Authenticated for \(environment.description)")
         }
+    }
+
+    /// Configure model storage base directory and migrate legacy storage if needed
+    private static func configureModelBaseDirectory(logger: SDKLogger) throws {
+        let fileManager = FileManager.default
+
+        guard let appSupportURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw SDKError.general(.initializationFailed, "Unable to access application support directory")
+        }
+
+        let runAnywhereURL = appSupportURL.appendingPathComponent("RunAnywhere", isDirectory: true)
+
+        // Migrate legacy Documents/RunAnywhere → Application Support/RunAnywhere if needed
+        if let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let legacyURL = documentsURL.appendingPathComponent("RunAnywhere", isDirectory: true)
+            if fileManager.fileExists(atPath: legacyURL.path) {
+                do {
+                    try fileManager.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
+
+                    if !fileManager.fileExists(atPath: runAnywhereURL.path) {
+                        try fileManager.moveItem(at: legacyURL, to: runAnywhereURL)
+                        logger.info("Migrated legacy RunAnywhere folder to Application Support")
+                    } else {
+                        let legacyContents = try fileManager.contentsOfDirectory(at: legacyURL, includingPropertiesForKeys: nil)
+                        let destinationContents = try fileManager.contentsOfDirectory(at: runAnywhereURL, includingPropertiesForKeys: nil)
+
+                        if destinationContents.isEmpty {
+                            for item in legacyContents {
+                                let destinationURL = runAnywhereURL.appendingPathComponent(item.lastPathComponent)
+                                try fileManager.moveItem(at: item, to: destinationURL)
+                            }
+                            try? fileManager.removeItem(at: legacyURL)
+                            logger.info("Migrated legacy RunAnywhere contents to Application Support")
+                        }
+                    }
+                } catch {
+                    logger.warning("Failed to migrate legacy RunAnywhere folder: \(error.localizedDescription)")
+                }
+            }
+        }
+
+        try fileManager.createDirectory(at: runAnywhereURL, withIntermediateDirectories: true)
+
+        // Exclude model data from iCloud backup
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? runAnywhereURL.setResourceValues(resourceValues)
+
+        try CppBridge.ModelPaths.setBaseDirectory(appSupportURL)
+        logger.debug("Model paths base directory set")
     }
 
 }
