@@ -84,6 +84,7 @@ public extension RunAnywhere {
 
         // Transcribe (C++ emits events)
         var sttResult = rac_stt_result_t()
+        defer { rac_stt_result_free(&sttResult) }
         let transcribeResult = audioData.withUnsafeBytes { audioPtr in
             rac_stt_component_transcribe(
                 handle,
@@ -292,6 +293,7 @@ public extension RunAnywhere {
         }
 
         var sttResult = rac_stt_result_t()
+        defer { rac_stt_result_free(&sttResult) }
         let transcribeResult = data.withUnsafeBytes { audioPtr in
             rac_stt_component_transcribe(
                 handle,

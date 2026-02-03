@@ -95,6 +95,7 @@ public extension RunAnywhere {
 
         // Synthesize (C++ emits events)
         var ttsResult = rac_tts_result_t()
+        defer { rac_tts_result_free(&ttsResult) }
         let synthesizeResult = text.withCString { textPtr in
             rac_tts_component_synthesize(handle, textPtr, &cOptions, &ttsResult)
         }

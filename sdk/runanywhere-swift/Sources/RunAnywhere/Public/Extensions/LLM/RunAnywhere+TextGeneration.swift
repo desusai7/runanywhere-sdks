@@ -60,6 +60,7 @@ public extension RunAnywhere {
 
         // Generate (C++ emits events)
         var llmResult = rac_llm_result_t()
+        defer { rac_llm_result_free(&llmResult) }
         let generateResult = prompt.withCString { promptPtr in
             rac_llm_component_generate(handle, promptPtr, &cOptions, &llmResult)
         }
