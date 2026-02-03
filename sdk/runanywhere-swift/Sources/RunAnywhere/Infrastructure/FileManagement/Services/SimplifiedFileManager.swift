@@ -5,7 +5,7 @@ import Foundation
 ///
 /// Directory Structure:
 /// ```
-/// Documents/RunAnywhere/
+/// Application Support/RunAnywhere/
 ///   Models/
 ///     {framework}/          # e.g., "onnx", "llamacpp"
 ///       {modelId}/          # e.g., "sherpa-onnx-whisper-tiny.en"
@@ -35,10 +35,52 @@ public class SimplifiedFileManager {
     // MARK: - Initialization
 
     public init() throws {
-        guard let documentsFolder = Folder.documents else {
-            throw SDKError.fileManagement(.permissionDenied, "Unable to access documents directory")
+        let logger = SDKLogger(category: "FileManager")
+        let fileManager = FileManager.default
+
+        guard let appSupportURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw SDKError.fileManagement(.permissionDenied, "Unable to access application support directory")
         }
-        self.baseFolder = try documentsFolder.createSubfolderIfNeeded(withName: "RunAnywhere")
+
+        var baseURL = appSupportURL.appendingPathComponent("RunAnywhere", isDirectory: true)
+
+        // Migrate legacy Documents/RunAnywhere → Application Support/RunAnywhere if needed
+        if let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let legacyURL = documentsURL.appendingPathComponent("RunAnywhere", isDirectory: true)
+            if fileManager.fileExists(atPath: legacyURL.path) {
+                do {
+                    try fileManager.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
+
+                    if !fileManager.fileExists(atPath: baseURL.path) {
+                        try fileManager.moveItem(at: legacyURL, to: baseURL)
+                        logger.info("Migrated legacy RunAnywhere folder to Application Support")
+                    } else {
+                        let legacyContents = try fileManager.contentsOfDirectory(at: legacyURL, includingPropertiesForKeys: nil)
+                        let destinationContents = try fileManager.contentsOfDirectory(at: baseURL, includingPropertiesForKeys: nil)
+
+                        if destinationContents.isEmpty {
+                            for item in legacyContents {
+                                let destinationURL = baseURL.appendingPathComponent(item.lastPathComponent)
+                                try fileManager.moveItem(at: item, to: destinationURL)
+                            }
+                            try? fileManager.removeItem(at: legacyURL)
+                            logger.info("Migrated legacy RunAnywhere contents to Application Support")
+                        }
+                    }
+                } catch {
+                    logger.warning("Failed to migrate legacy RunAnywhere folder: \(error.localizedDescription)")
+                }
+            }
+        }
+
+        try fileManager.createDirectory(at: baseURL, withIntermediateDirectories: true)
+
+        // Exclude model data from iCloud backup
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? baseURL.setResourceValues(resourceValues)
+
+        self.baseFolder = try Folder(path: baseURL.path)
         try createDirectoryStructure()
     }
 
