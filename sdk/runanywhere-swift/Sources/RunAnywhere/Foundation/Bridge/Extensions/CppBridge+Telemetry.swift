@@ -9,6 +9,12 @@
 import CRACommons
 import Foundation
 
+private struct PendingTelemetryRequest {
+    let path: String
+    let json: String
+    let requiresAuth: Bool
+}
+
 // MARK: - Events Bridge
 
 extension CppBridge {
@@ -70,6 +76,16 @@ extension CppBridge {
 
         private static var manager: OpaquePointer?
         private static let lock = NSLock()
+        private static let pendingLock = NSLock()
+        private static let maxPendingRequests = 200
+        private static var pendingRequests: [PendingTelemetryRequest] = []
+
+        private static func withManager<T>(_ body: (OpaquePointer?) -> T) -> T {
+            lock.lock()
+            let current = manager
+            lock.unlock()
+            return body(current)
+        }
 
         /// Initialize telemetry manager
         static func initialize(environment: SDKEnvironment) {
@@ -121,22 +137,72 @@ extension CppBridge {
             type: rac_event_type_t,
             data: UnsafePointer<rac_analytics_event_data_t>
         ) {
-            lock.lock()
-            let mgr = manager
-            lock.unlock()
-
-            guard let mgr = mgr else { return }
-            rac_telemetry_manager_track_analytics(mgr, type, data)
+            withManager { mgr in
+                guard let mgr = mgr else { return }
+                rac_telemetry_manager_track_analytics(mgr, type, data)
+            }
         }
 
         /// Flush pending events
         public static func flush() {
-            lock.lock()
-            let mgr = manager
-            lock.unlock()
+            withManager { mgr in
+                guard let mgr = mgr else { return }
+                rac_telemetry_manager_flush(mgr)
+            }
+        }
 
-            guard let mgr = mgr else { return }
-            rac_telemetry_manager_flush(mgr)
+        /// Queue telemetry HTTP requests until HTTP is configured
+        fileprivate static func enqueuePendingRequest(_ request: PendingTelemetryRequest) {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+
+            if pendingRequests.count >= maxPendingRequests {
+                pendingRequests.removeFirst()
+            }
+            pendingRequests.append(request)
+        }
+
+        /// Flush queued telemetry HTTP requests (after HTTP is configured)
+        public static func flushPendingRequests() {
+            pendingLock.lock()
+            let requests = pendingRequests
+            pendingRequests.removeAll()
+            pendingLock.unlock()
+
+            guard !requests.isEmpty else { return }
+
+            Task {
+                for request in requests {
+                    await performTelemetryHTTP(
+                        path: request.path,
+                        json: request.json,
+                        requiresAuth: request.requiresAuth
+                    )
+                }
+            }
+        }
+
+        fileprivate static func notifyHTTPComplete(success: Bool, errorMessage: String?) {
+            withManager { mgr in
+                guard let mgr = mgr else { return }
+                if let errorMessage = errorMessage {
+                    errorMessage.withCString { msg in
+                        rac_telemetry_manager_http_complete(
+                            mgr,
+                            success ? RAC_TRUE : RAC_FALSE,
+                            nil,
+                            msg
+                        )
+                    }
+                } else {
+                    rac_telemetry_manager_http_complete(
+                        mgr,
+                        success ? RAC_TRUE : RAC_FALSE,
+                        nil,
+                        nil
+                    )
+                }
+            }
         }
     }
 }
@@ -167,14 +233,22 @@ private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool
     let isConfigured = await CppBridge.HTTP.shared.isConfigured
     guard isConfigured else {
         logger.debug("HTTP not configured, cannot send telemetry to \(path). Events will be queued.")
+        CppBridge.Telemetry.enqueuePendingRequest(
+            PendingTelemetryRequest(path: path, json: json, requiresAuth: requiresAuth)
+        )
         return
     }
 
     do {
         _ = try await CppBridge.HTTP.shared.post(path, json: json, requiresAuth: requiresAuth)
         logger.debug("✅ Telemetry sent to \(path)")
+        CppBridge.Telemetry.notifyHTTPComplete(success: true, errorMessage: nil)
     } catch {
         logger.error("❌ HTTP failed for telemetry to \(path): \(error)")
+        CppBridge.Telemetry.notifyHTTPComplete(
+            success: false,
+            errorMessage: error.localizedDescription
+        )
     }
 }
 

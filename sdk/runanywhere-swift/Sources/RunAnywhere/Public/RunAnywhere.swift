@@ -324,6 +324,7 @@ public enum RunAnywhere {
             // Step 1.5: Flush any queued telemetry events now that HTTP is configured
             // This ensures events queued during initialization are sent
             CppBridge.Telemetry.flush()
+            CppBridge.Telemetry.flushPendingRequests()
             logger.debug("Flushed queued telemetry events after HTTP configuration")
         }
 
