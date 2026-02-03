@@ -146,6 +146,9 @@ public enum RunAnywhere {
         // Shutdown all C++ bridges and state
         CppBridge.shutdown()
         CppBridge.State.shutdown()
+        Task {
+            await CppBridge.HTTP.shared.reset()
+        }
 
         logger.info("SDK state reset completed")
     }

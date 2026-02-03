@@ -63,6 +63,19 @@ public actor HTTPService: NetworkService {
         logger.info("HTTP service configured with base URL: \(baseURL.host ?? "unknown")")
     }
 
+    /// Reset HTTP configuration back to defaults
+    public func reset() {
+        baseURL = nil
+        apiKey = nil
+
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30.0
+        config.httpAdditionalHeaders = Self.defaultHeaders
+        session = URLSession(configuration: config)
+
+        logger.info("HTTP service reset")
+    }
+
     /// Configure with URL string
     public func configure(baseURL: String, apiKey: String) {
         guard let url = URL(string: baseURL) else {
